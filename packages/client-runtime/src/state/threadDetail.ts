@@ -8,6 +8,7 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { sameData } from "./sameData.ts";
 
 import {
+  canForkProjectedAssistantItem,
   deriveThreadQueueWorkflowState,
   getUserQueuedThreadRuns,
   resolveActiveThreadRun,
@@ -43,6 +44,7 @@ import {
 import { arrayElementsEqual, parseThreadKey, threadKey } from "./entities.ts";
 import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.ts";
 
+const NO_FORK = Atom.make(null);
 const EMPTY_VISIBLE_TURN_ITEMS: OrchestrationV2ThreadProjection["visibleTurnItems"] = Object.freeze(
   [],
 );
@@ -425,6 +427,34 @@ export function createEnvironmentThreadDetailAtoms<E>(
     );
   });
 
+  const latestForkTargetAtomFamily = Atom.family((key: string) => {
+    const { environmentId } = parseThreadKey(key);
+    return Atom.make((get) => {
+      const projectedItem = get(quietVisibleTurnItemsAtomFamily(key)).findLast(
+        ({ item }) => item.type === "assistant_message" && item.status === "completed",
+      );
+      if (!projectedItem || projectedItem.item.runId === null) return null;
+      // An inherited reply belongs to the original thread, including its provider session.
+      const { sourceThreadId, item } = projectedItem;
+      const source = get(
+        quietThreadAtomFamily(threadKey({ environmentId, threadId: sourceThreadId })),
+      )?.projection;
+      const provider = source?.providerThreads.find(
+        (thread) => thread.id === item.providerThreadId,
+      );
+      const capabilities = source?.providerSessions.find(
+        (session) => session.id === provider?.providerSessionId,
+      )?.capabilities;
+      return canForkProjectedAssistantItem({ projectedItem, capabilities })
+        ? { sourceThreadId, runId: projectedItem.item.runId }
+        : null;
+    }).pipe(
+      Atom.withEquality(sameData),
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`environment-latest-fork-target:${key}`),
+    );
+  });
+
   // Holds while only streamed assistant text moves, so the timeline re-renders on structure;
   // each streaming message reads its text through assistantMessageTextAtom.
   const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
@@ -754,6 +784,8 @@ export function createEnvironmentThreadDetailAtoms<E>(
       checkpointSummariesAtomFamily(threadKey(ref)),
     stateAtom: (ref: ScopedThreadRef) => threadStateValueAtomFamily(threadKey(ref)),
     threadAtom: (ref: ScopedThreadRef) => threadAtomFamily(threadKey(ref)),
+    latestForkTargetAtom: (ref: ScopedThreadRef | null) =>
+      ref === null ? NO_FORK : latestForkTargetAtomFamily(threadKey(ref)),
     quietThreadAtom: (ref: ScopedThreadRef) => quietThreadAtomFamily(threadKey(ref)),
     visibleTurnItemsAtom: (ref: ScopedThreadRef) => visibleTurnItemsAtomFamily(threadKey(ref)),
     quietVisibleTurnItemsAtom: (ref: ScopedThreadRef) =>
