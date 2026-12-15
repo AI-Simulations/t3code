@@ -1025,6 +1025,257 @@ describe("EventSinkV2 batching and isolation", () => {
     },
   );
 
+  it.effect(
+    "commits pure provider batches in one atomic worker IPC and isolates constraint failures",
+    () =>
+      Effect.gen(function* () {
+        const writerBatches: Array<{ readonly atomic: boolean; readonly size: number }> = [];
+        const originalPostMessage = NodeWorkerThreads.Worker.prototype.postMessage;
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi
+              .spyOn(NodeWorkerThreads.Worker.prototype, "postMessage")
+              .mockImplementation(function (this: NodeWorkerThreads.Worker, ...args) {
+                const [message] = args as [
+                  {
+                    readonly atomic?: boolean;
+                    readonly sql?: string;
+                    readonly batch?: ReadonlyArray<unknown>;
+                  },
+                ];
+                if (message && ("sql" in message || "batch" in message)) {
+                  writerBatches.push({
+                    atomic: message.atomic === true,
+                    size: message.batch ? message.batch.length : 1,
+                  });
+                }
+                return originalPostMessage.apply(this, args);
+              }),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        );
+
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "provider-batch-atomic-" });
+        const stores = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provideMerge(SqlitePersistence.layerFromPath(path.join(dir, "statev2.sqlite"))),
+        );
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const now = yield* DateTime.now;
+          const threadIds = ["one-shot", "retry-a", "retry-dup", "retry-b"].map((id) =>
+            ThreadId.make(id),
+          );
+          yield* sink.write({
+            events: threadIds.map((threadId) =>
+              threadCreatedEvent(`created:${threadId}`, makeThread(threadId, now)),
+            ),
+          });
+          const run = makeRun(threadIds[0]!, RunId.make("run:one-shot"), now, {
+            status: "running",
+          });
+          yield* sink.write({ events: [runEvent("created:run", "run.created", run, now)] });
+
+          // Part 1: pure multi-entity provider batch commits in 1 atomic writer IPC.
+          const gateStarted = yield* Deferred.make<void>();
+          const gateRelease = yield* Deferred.make<void>();
+          const burstPulled = yield* Deferred.make<void>();
+          const input = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent, Cause.Done>();
+          let pulls = 0;
+          let first = true;
+          const touchedAt = DateTime.add(now, { minutes: 2 });
+          const oneShotConsumer = yield* sink
+            .consumeProviderEvents(
+              Stream.fromQueue(input).pipe(
+                Stream.tap(() =>
+                  ++pulls === 4 ? Deferred.succeed(burstPulled, undefined) : Effect.void,
+                ),
+              ),
+              (raw) => {
+                if (first) {
+                  first = false;
+                  return Deferred.succeed(gateStarted, undefined).pipe(
+                    Effect.andThen(Deferred.await(gateRelease)),
+                  );
+                }
+                if (raw.type === "node.updated") {
+                  return sink
+                    .write({ events: [nodeUpdatedEvent("batch:node", raw.node, touchedAt)] })
+                    .pipe(Effect.asVoid);
+                }
+                if (raw.type === "message.updated") {
+                  return sink
+                    .write({ events: [messageUpdatedEvent("batch:msg", raw.message, touchedAt)] })
+                    .pipe(Effect.asVoid);
+                }
+                if (raw.type === "turn_item.updated") {
+                  return sink
+                    .write({
+                      events: [turnItemUpdatedEvent("batch:item", raw.turnItem, touchedAt)],
+                    })
+                    .pipe(Effect.asVoid);
+                }
+                return Effect.void;
+              },
+              Effect.succeed(false),
+              Effect.succeed(true),
+            )
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+
+          yield* Queue.offer(input, {
+            type: "node.updated",
+            driver: TEST_PROVIDER_DRIVER,
+            node: makeNode(threadIds[0]!, NodeId.make("node:gate"), now),
+          });
+          yield* Deferred.await(gateStarted);
+          yield* Queue.offerAll(input, [
+            {
+              type: "node.updated",
+              driver: TEST_PROVIDER_DRIVER,
+              node: makeNode(threadIds[0]!, NodeId.make("node:one-shot"), touchedAt, {
+                runId: run.id,
+              }),
+            },
+            {
+              type: "message.updated",
+              driver: TEST_PROVIDER_DRIVER,
+              message: makeMessage(threadIds[0]!, MessageId.make("msg:one-shot"), touchedAt, {
+                runId: run.id,
+                streaming: true,
+              }),
+            },
+            {
+              type: "turn_item.updated",
+              driver: TEST_PROVIDER_DRIVER,
+              turnItem: makeDynamicToolItem(
+                threadIds[0]!,
+                TurnItemId.make("item:one-shot"),
+                touchedAt,
+                { runId: run.id, status: "running" },
+              ),
+            },
+          ]);
+          yield* Deferred.await(burstPulled);
+          yield* TestClock.adjust(0);
+          yield* Queue.end(input);
+
+          writerBatches.length = 0;
+          yield* Deferred.succeed(gateRelease, undefined);
+          yield* Fiber.join(oneShotConsumer);
+          assert.strictEqual(writerBatches.length, 1);
+          assert.isTrue(writerBatches[0]!.atomic);
+          assert.strictEqual(
+            DateTime.toEpochMillis((yield* projections.getThread(threadIds[0]!)).updatedAt),
+            DateTime.toEpochMillis(touchedAt),
+          );
+          const records = yield* projections.getThreadRecords(threadIds[0]!, [
+            "nodes",
+            "messages",
+            "turnItems",
+          ]);
+          assert.lengthOf(records.nodes, 1);
+          assert.lengthOf(records.messages, 1);
+          assert.lengthOf(records.turnItems, 1);
+
+          // Part 2: duplicate event id in a multi-stream batch retries unit-by-unit atomically.
+          const retryThreads = threadIds.slice(1);
+          const retryGateStarted = yield* Deferred.make<void>();
+          const retryGateRelease = yield* Deferred.make<void>();
+          const retryPulled = yield* Deferred.make<void>();
+          let retryArrivals = 0;
+          const retryQueues = yield* Effect.forEach(retryThreads, () =>
+            Queue.unbounded<ProviderAdapter.ProviderAdapterEvent, Cause.Done>(),
+          );
+          const retryConsumers = yield* Effect.forEach(retryQueues, (queue, index) => {
+            let isGate = index === 0;
+            return sink
+              .consumeProviderEvents(
+                Stream.fromQueue(queue).pipe(
+                  Stream.tap(() =>
+                    ++retryArrivals === 4 ? Deferred.succeed(retryPulled, undefined) : Effect.void,
+                  ),
+                ),
+                (raw) => {
+                  if (isGate) {
+                    isGate = false;
+                    return Deferred.succeed(retryGateStarted, undefined).pipe(
+                      Effect.andThen(Deferred.await(retryGateRelease)),
+                    );
+                  }
+                  if (raw.type !== "message.updated") return Effect.void;
+                  return sink
+                    .write({
+                      events: [
+                        messageUpdatedEvent(
+                          index === 1 ? `created:${threadIds[0]!}` : `retry:ok:${index}`,
+                          raw.message,
+                          DateTime.add(now, { minutes: index + 5 }),
+                        ),
+                      ],
+                    })
+                    .pipe(Effect.asVoid);
+                },
+                Effect.succeed(false),
+                Effect.succeed(true),
+              )
+              .pipe(Effect.exit, Effect.forkScoped({ startImmediately: true }));
+          });
+
+          yield* Queue.offer(retryQueues[0]!, {
+            type: "message.updated",
+            driver: TEST_PROVIDER_DRIVER,
+            message: makeMessage(retryThreads[0]!, MessageId.make("msg:retry-gate"), now),
+          });
+          yield* Deferred.await(retryGateStarted);
+          for (const [index, threadId] of retryThreads.entries()) {
+            yield* Queue.offer(retryQueues[index]!, {
+              type: "message.updated",
+              driver: TEST_PROVIDER_DRIVER,
+              message: makeMessage(threadId, MessageId.make(`msg:retry:${index}`), now),
+            });
+          }
+          yield* Deferred.await(retryPulled);
+          yield* TestClock.adjust(0);
+          yield* Effect.forEach(retryQueues, Queue.end, { discard: true });
+
+          writerBatches.length = 0;
+          yield* Deferred.succeed(retryGateRelease, undefined);
+          const exits = yield* Effect.forEach(retryConsumers, Fiber.join);
+          assert.isTrue(Exit.isSuccess(exits[0]!));
+          assert.isTrue(Exit.isFailure(exits[1]!));
+          assert.isTrue(Exit.isSuccess(exits[2]!));
+          assert.isTrue(writerBatches.every((entry) => entry.atomic));
+          assert.strictEqual(writerBatches.length, 4);
+          assert.lengthOf(
+            (yield* projections.getThreadRecords(retryThreads[0]!, ["messages"])).messages,
+            1,
+          );
+          assert.lengthOf(
+            (yield* projections.getThreadRecords(retryThreads[1]!, ["messages"])).messages,
+            0,
+          );
+          assert.lengthOf(
+            (yield* projections.getThreadRecords(retryThreads[2]!, ["messages"])).messages,
+            1,
+          );
+          assert.strictEqual(
+            DateTime.toEpochMillis((yield* projections.getThread(retryThreads[1]!)).updatedAt),
+            DateTime.toEpochMillis(now),
+          );
+        }).pipe(
+          Effect.provide(EventSink.layer.pipe(Layer.provideMerge(stores))),
+          Effect.provideService(
+            ConfigProvider.ConfigProvider,
+            ConfigProvider.fromUnknown({ T3CODE_PROVIDER_COMMIT_BATCHING: true }),
+          ),
+        );
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("groups shutdown commits across batches and stays idempotent", () => {
     let commits = 0;
     const tracer = Tracer.make({

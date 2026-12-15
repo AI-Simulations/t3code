@@ -358,6 +358,115 @@ const workerClients = new WeakSet<Client.SqlClient>();
 const AtomicWrite = Context.Reference<boolean>("@t3tools/shared/nodeSqliteClient/AtomicWrite", {
   defaultValue: () => false,
 });
+const ReservedConnection = Context.Reference<Connection | undefined>(
+  "@t3tools/shared/nodeSqliteClient/ReservedConnection",
+  { defaultValue: () => undefined },
+);
+
+const isNoTransactionError = (error: SqlError): boolean => {
+  const cause = error.reason.cause;
+  const message =
+    typeof cause === "string"
+      ? cause
+      : Predicate.hasProperty(cause, "message") && typeof cause.message === "string"
+        ? cause.message
+        : "";
+  return /no transaction is active/i.test(message);
+};
+
+export interface DeferredAtomicTransaction {
+  readonly atomicBatch: Client.SqlClient["batch"];
+  readonly openTransaction: Effect.Effect<void, SqlError>;
+  readonly inTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
+  readonly commitTransaction: Effect.Effect<void, SqlError>;
+}
+
+/**
+ * Reserve the writer without opening a SQLite transaction upfront. Pure batches commit in one
+ * atomic worker IPC; mixed batches promote the same reservation to an interactive transaction.
+ */
+export const withDeferredAtomicTransaction = Effect.fn(
+  "SqliteClient.withDeferredAtomicTransaction",
+)(function* <A, E, R>(
+  sql: Client.SqlClient,
+  use: (tx: DeferredAtomicTransaction) => Effect.Effect<A, E, R>,
+) {
+  if (
+    !workerClients.has(sql) ||
+    (yield* ReadOnly) ||
+    Option.isSome(yield* Effect.serviceOption(sql.transactionService))
+  ) {
+    return yield* sql.withTransaction(
+      Effect.suspend(() =>
+        use({
+          atomicBatch: (statements) => sql.withTransaction(sql.batch(statements)),
+          openTransaction: Effect.void,
+          inTransaction: (effect) => effect,
+          commitTransaction: Effect.void,
+        }),
+      ),
+    );
+  }
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const connection = yield* sql.reserve;
+      let txOpen = false;
+      const rollbackIfOpen = Effect.suspend(() => {
+        if (!txOpen) return Effect.void;
+        txOpen = false;
+        return connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
+          Effect.catchIf(isNoTransactionError, () => Effect.void),
+          Effect.asVoid,
+        );
+      });
+      yield* Effect.addFinalizer(() => rollbackIfOpen.pipe(Effect.ignore));
+      const inTransaction = <A2, E2, R2>(effect: Effect.Effect<A2, E2, R2>) =>
+        Effect.provideService(effect, sql.transactionService, [connection, 0]);
+      const tx: DeferredAtomicTransaction = {
+        atomicBatch: (statements) =>
+          txOpen
+            ? inTransaction(sql.withTransaction(sql.batch(statements)))
+            : sql
+                .batch(statements)
+                .pipe(
+                  Effect.provideService(sql.transactionService, [connection, 0]),
+                  Effect.provideService(AtomicWrite, true),
+                ),
+        openTransaction: Effect.uninterruptible(
+          Effect.suspend(() =>
+            txOpen
+              ? Effect.void
+              : connection.executeUnprepared("BEGIN IMMEDIATE", [], undefined).pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      txOpen = true;
+                    }),
+                  ),
+                  Effect.asVoid,
+                ),
+          ),
+        ),
+        inTransaction,
+        commitTransaction: Effect.uninterruptible(
+          Effect.suspend(() => {
+            if (!txOpen) return Effect.void;
+            txOpen = false;
+            return connection.executeUnprepared("COMMIT", [], undefined).pipe(
+              Effect.onError(() =>
+                connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
+                  Effect.catchIf(isNoTransactionError, () => Effect.void),
+                  Effect.ignore,
+                ),
+              ),
+              Effect.asVoid,
+            );
+          }),
+        ),
+      };
+      return yield* use(tx).pipe(Effect.provideService(ReservedConnection, connection));
+    }),
+  );
+});
 
 /** Hold one writer reservation across a failed batch and any ordered retries. */
 export const withAtomicBatches = Effect.fn("SqliteClient.withAtomicBatches")(function* <A, E, R>(
@@ -1193,8 +1302,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
       // Started before routing, so lock wait includes waiting for reader admission.
       return Effect.withFiber((fiber) => {
         const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
+        const reserved = Context.get(fiber.context, ReservedConnection);
         return Effect.flatMap(route(claimed, restore), (target) =>
-          restore(borrowTarget(target, use, start)),
+          reserved === target.connection
+            ? restore(use(target.connection))
+            : restore(borrowTarget(target, use, start)),
         );
       }).pipe(Effect.ensuring(Effect.suspend(() => release)));
     });
@@ -1237,7 +1349,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
       const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
       const pending = fiber.getRef(TransactionAcquire);
       const restore = pending?.restore ?? maskRestore;
+      const reserved = Context.get(fiber.context, ReservedConnection);
       return Effect.flatMap(route(claimedUntilScopeCloses, restore), (target) => {
+        if (reserved === target.connection) return Effect.succeed(target.connection);
         const scope = Context.getUnsafe(fiber.context, Scope.Scope);
         const clock = fiber.getRef(Clock.Clock);
         const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
@@ -1263,17 +1377,6 @@ const make = Effect.fn("makeWithDatabase")(function* (
       });
     }),
   );
-
-  const isNoTransactionError = (error: SqlError): boolean => {
-    const cause = error.reason.cause;
-    const message =
-      typeof cause === "string"
-        ? cause
-        : Predicate.hasProperty(cause, "message") && typeof cause.message === "string"
-          ? cause.message
-          : "";
-    return /no transaction is active/i.test(message);
-  };
 
   const client = yield* Client.make({
     driver: "node:sqlite",
