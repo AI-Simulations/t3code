@@ -4,6 +4,7 @@ import * as NodeWorkerThreads from "node:worker_threads";
 
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -381,6 +382,8 @@ export interface DeferredAtomicTransaction {
   readonly commitTransaction: Effect.Effect<void, SqlError>;
 }
 
+const RollbackDeferredTransaction = Symbol("DeferredAtomicTransaction.Rollback");
+
 /**
  * Reserve the writer without opening a SQLite transaction upfront. Pure batches commit in one
  * atomic worker IPC; mixed batches promote the same reservation to an interactive transaction.
@@ -410,58 +413,97 @@ export const withDeferredAtomicTransaction = Effect.fn(
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const connection = yield* sql.reserve;
-      let txOpen = false;
-      const rollbackIfOpen = Effect.suspend(() => {
-        if (!txOpen) return Effect.void;
-        txOpen = false;
-        return connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
-          Effect.catchIf(isNoTransactionError, () => Effect.void),
-          Effect.asVoid,
+      let activeTx:
+        | {
+            readonly services: Context.Context<never>;
+            readonly commitGate: Deferred.Deferred<boolean>;
+            readonly fiber: Fiber.Fiber<void, SqlError>;
+            settled: boolean;
+          }
+        | undefined;
+      const closeTx = (commit: boolean) =>
+        Effect.suspend((): Effect.Effect<void, SqlError> => {
+          const current = activeTx;
+          if (current === undefined || current.settled) return Effect.void;
+          current.settled = true;
+          return Deferred.succeed(current.commitGate, commit).pipe(
+            Effect.andThen(
+              commit ? Fiber.join(current.fiber) : Fiber.await(current.fiber).pipe(Effect.asVoid),
+            ),
+          );
+        });
+      yield* Effect.addFinalizer(() => closeTx(false).pipe(Effect.ignoreCause));
+      const inTransaction = <A2, E2, R2>(
+        effect: Effect.Effect<A2, E2, R2>,
+      ): Effect.Effect<A2, E2, R2> =>
+        Effect.suspend(() =>
+          activeTx === undefined
+            ? effect
+            : Effect.updateContext(effect, (current) =>
+                Option.isSome(Context.getOption(current, sql.transactionService))
+                  ? current
+                  : Context.merge(current, activeTx!.services),
+              ),
         );
-      });
-      yield* Effect.addFinalizer(() => rollbackIfOpen.pipe(Effect.ignore));
-      const inTransaction = <A2, E2, R2>(effect: Effect.Effect<A2, E2, R2>) =>
-        Effect.provideService(effect, sql.transactionService, [connection, 0]);
       const tx: DeferredAtomicTransaction = {
         atomicBatch: (statements) =>
-          txOpen
-            ? inTransaction(sql.withTransaction(sql.batch(statements)))
-            : sql
-                .batch(statements)
-                .pipe(
-                  Effect.provideService(sql.transactionService, [connection, 0]),
-                  Effect.provideService(AtomicWrite, true),
-                ),
-        openTransaction: Effect.uninterruptible(
           Effect.suspend(() =>
-            txOpen
-              ? Effect.void
-              : connection.executeUnprepared("BEGIN IMMEDIATE", [], undefined).pipe(
-                  Effect.tap(() =>
-                    Effect.sync(() => {
-                      txOpen = true;
-                    }),
+            activeTx !== undefined
+              ? inTransaction(sql.withTransaction(sql.batch(statements)))
+              : sql
+                  .batch(statements)
+                  .pipe(
+                    Effect.provideService(sql.transactionService, [connection, 0]),
+                    Effect.provideService(AtomicWrite, true),
                   ),
-                  Effect.asVoid,
-                ),
           ),
-        ),
-        inTransaction,
-        commitTransaction: Effect.uninterruptible(
+        // Promote through a real sql.withTransaction so nested savepoints inherit Effect's
+        // private TransactionSemaphore, afterCommit buffer, and deferred Reactivity.
+        openTransaction: Effect.uninterruptible(
           Effect.suspend(() => {
-            if (!txOpen) return Effect.void;
-            txOpen = false;
-            return connection.executeUnprepared("COMMIT", [], undefined).pipe(
-              Effect.onError(() =>
-                connection.executeUnprepared("ROLLBACK", [], undefined).pipe(
-                  Effect.catchIf(isNoTransactionError, () => Effect.void),
-                  Effect.ignore,
-                ),
-              ),
-              Effect.asVoid,
-            );
+            if (activeTx !== undefined) return Effect.void;
+            return Effect.gen(function* () {
+              const before = yield* Effect.context<never>();
+              const opened = yield* Deferred.make<Context.Context<never>, SqlError>();
+              const commitGate = yield* Deferred.make<boolean>();
+              const fiber = yield* sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const after = yield* Effect.context<never>();
+                    const delta = new Map<string, unknown>();
+                    for (const [key, value] of after.mapUnsafe) {
+                      if (
+                        key !== Tracer.ParentSpan.key &&
+                        key !== TransactionAcquire.key &&
+                        before.mapUnsafe.get(key) !== value
+                      ) {
+                        delta.set(key, value);
+                      }
+                    }
+                    yield* Deferred.succeed(opened, Context.makeUnsafe(delta));
+                    const shouldCommit = yield* Effect.interruptible(Deferred.await(commitGate));
+                    if (!shouldCommit) return yield* Effect.fail(RollbackDeferredTransaction);
+                  }),
+                )
+                .pipe(
+                  Effect.provideService(ReservedConnection, connection),
+                  Effect.catchIf(
+                    (error): error is typeof RollbackDeferredTransaction =>
+                      error === RollbackDeferredTransaction,
+                    () => Effect.void,
+                  ),
+                  Effect.onError((cause) => Deferred.failCause(opened, cause).pipe(Effect.asVoid)),
+                  Effect.forkDetach({ startImmediately: true, uninterruptible: false }),
+                );
+              const services = yield* Deferred.await(opened).pipe(
+                Effect.onError(() => Fiber.await(fiber).pipe(Effect.asVoid)),
+              );
+              activeTx = { services, commitGate, fiber, settled: false };
+            });
           }),
         ),
+        inTransaction,
+        commitTransaction: Effect.uninterruptible(closeTx(true)),
       };
       return yield* use(tx).pipe(Effect.provideService(ReservedConnection, connection));
     }),

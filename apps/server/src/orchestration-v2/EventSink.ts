@@ -78,12 +78,20 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
-interface StagedBatchWrite {
-  readonly write: ProgressWrite;
-  readonly threadTouch: readonly [ThreadId, string] | undefined;
-  readonly unit: ProviderCommitBatch.CommitUnitContext | undefined;
-  readonly unitIndex: number;
-}
+type StagedBatchWrite =
+  | {
+      readonly kind: "event";
+      readonly write: ProgressWrite;
+      readonly threadTouch: readonly [ThreadId, string] | undefined;
+      readonly unit: ProviderCommitBatch.CommitUnitContext | undefined;
+      readonly unitIndex: number;
+    }
+  | {
+      readonly kind: "position";
+      readonly statements: ReadonlyArray<Statement.Statement<unknown>>;
+      readonly unit: ProviderCommitBatch.CommitUnitContext | undefined;
+      readonly unitIndex: number;
+    };
 interface ProviderBatchStaging {
   readonly staged: Array<StagedBatchWrite>;
   readonly tx: NodeSqliteClient.DeferredAtomicTransaction;
@@ -92,14 +100,24 @@ interface ProviderBatchStaging {
   currentUnitIndex: number;
   currentUnitStart: number;
   unitSavepoint: boolean;
-  readonly materialize: Effect.Effect<void, SqlError.SqlError>;
+  rebaseCurrentUnitSnapshot:
+    | ((prior: {
+        readonly failedEvents: number;
+        readonly failedWrites: number;
+        readonly rebuiltTouches: boolean;
+      }) => void)
+    | undefined;
+  readonly materialize: Effect.Effect<
+    void,
+    SqlError.SqlError | ProviderCommitBatch.CommitBatchError
+  >;
 }
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   eventCount: number;
   writeCount: number;
-  readonly staging?: ProviderBatchStaging;
+  staging?: ProviderBatchStaging;
 }
 interface ProgressWrite {
   readonly event: OrchestrationV2DomainEvent;
@@ -758,11 +776,12 @@ const layerBase: Layer.Layer<
                 })
               : undefined;
           // A complete snapshot has no dependent reads, answer merge or outbox work.
+          // Plan updates read the previous plan to compute step durations, so never defer them.
           if (
             position ||
             event.type === "node.updated" ||
             event.type === "message.updated" ||
-            event.type === "plan.updated" ||
+            (!canStageInBatch && event.type === "plan.updated") ||
             (event.type === "provider-turn.updated" && event.payload.tokenUsage !== undefined)
           ) {
             const insert = yield* prepareInsert(event, position?.ordinal, input.skipUnchangedNode);
@@ -793,6 +812,7 @@ const layerBase: Layer.Layer<
                   ? undefined
                   : [event.threadId, DateTime.formatIso(event.occurredAt)];
               staging.staged.push({
+                kind: "event",
                 write: progressWrite,
                 threadTouch: touch,
                 unit: staging.currentUnit,
@@ -1482,11 +1502,18 @@ const layerBase: Layer.Layer<
       },
     ) {
       const statements: Statement.Statement<unknown>[] = [];
-      const rows: number[] = [];
+      const eventRows: Array<{
+        readonly rowIndex: number;
+        readonly event: OrchestrationV2DomainEvent;
+      }> = [];
       const touches = options.includeTouches ? new Map<ThreadId, string>() : undefined;
       for (const entry of writes) {
+        if (entry.kind === "position") {
+          statements.push(...entry.statements);
+          continue;
+        }
         statements.push(...entry.write.prefix);
-        rows.push(statements.length);
+        eventRows.push({ rowIndex: statements.length, event: entry.write.event });
         statements.push(entry.write.insert);
         statements.push(...entry.write.projections);
         if (touches !== undefined && entry.threadTouch !== undefined) {
@@ -1498,17 +1525,16 @@ const layerBase: Layer.Layer<
           statements.push(ProjectionStore.threadTouch(sql, threadId, updatedAt));
         }
       }
-      if (options.highWater !== undefined) {
+      if (options.highWater !== undefined && eventRows.length > 0) {
         statements.push(options.highWater);
       }
       const results = yield* runBatch(statements);
       const committed: Array<OrchestrationV2StoredEvent> = [];
-      for (let i = 0; i < writes.length; i++) {
-        const row = results[rows[i]!]![0] as
+      for (const { rowIndex, event } of eventRows) {
+        const row = results[rowIndex]![0] as
           | { readonly sequence: number; readonly ordinal?: number }
           | undefined;
         if (!row) continue;
-        const event = writes[i]!.write.event;
         const normalized =
           event.type === "turn-item.updated" && row.ordinal !== undefined
             ? { ...event, payload: { ...event.payload, ordinal: row.ordinal } }
@@ -1612,6 +1638,7 @@ const layerBase: Layer.Layer<
                 currentUnitIndex: 0,
                 currentUnitStart: 0,
                 unitSavepoint: false,
+                rebaseCurrentUnitSnapshot: undefined,
                 materialize: Effect.gen(function* () {
                   if (staging.materialized) return;
                   yield* tx.openTransaction;
@@ -1625,27 +1652,40 @@ const layerBase: Layer.Layer<
                     batch.publish.push(publishStoredEvents(committed, []));
                     batch.projection.projectedSequence = committed.at(-1)!.sequence;
                   };
+                  let priorFailedEvents = 0;
+                  let priorFailedWrites = 0;
+                  let priorRebuiltTouches = false;
                   if (prior.length > 0) {
                     const groups = groupStagedByUnit(prior);
                     const flushed = yield* tx
                       .inTransaction(
-                        executeStagedWrites(prior, sql.batch, { includeTouches: false }),
+                        sql.withTransaction(
+                          executeStagedWrites(prior, sql.batch, { includeTouches: false }),
+                        ),
                       )
                       .pipe(
                         Effect.catchIf(
-                          (error) => groups.length > 1 && isRetryableConstraintError(error),
+                          (error) =>
+                            groups.some((group) => group.unit !== undefined) &&
+                            isRetryableConstraintError(error),
                           () =>
                             Effect.gen(function* () {
+                              priorRebuiltTouches = true;
                               const committed: Array<OrchestrationV2StoredEvent> = [];
                               const failedStreams = new Set<object>();
                               batch.projection.threadTouches.clear();
                               for (const group of groups) {
+                                const groupEventCount = group.writes.filter(
+                                  (entry) => entry.kind === "event",
+                                ).length;
                                 if (
                                   group.unit !== undefined &&
                                   failedStreams.has(group.unit.streamOwner)
                                 ) {
-                                  batch.writeCount -= group.writes.length;
-                                  batch.eventCount -= group.writes.length;
+                                  batch.writeCount -= groupEventCount;
+                                  batch.eventCount -= groupEventCount;
+                                  priorFailedWrites += groupEventCount;
+                                  priorFailedEvents += groupEventCount;
                                   continue;
                                 }
                                 const exit = yield* tx
@@ -1660,7 +1700,7 @@ const layerBase: Layer.Layer<
                                 if (exit._tag === "Success") {
                                   committed.push(...exit.value);
                                   for (const entry of group.writes) {
-                                    if (entry.threadTouch !== undefined) {
+                                    if (entry.kind === "event" && entry.threadTouch !== undefined) {
                                       batch.projection.threadTouches.set(
                                         entry.threadTouch[0],
                                         entry.threadTouch[1],
@@ -1668,15 +1708,17 @@ const layerBase: Layer.Layer<
                                     }
                                   }
                                 } else {
-                                  batch.writeCount -= group.writes.length;
-                                  batch.eventCount -= group.writes.length;
+                                  batch.writeCount -= groupEventCount;
+                                  batch.eventCount -= groupEventCount;
+                                  priorFailedWrites += groupEventCount;
+                                  priorFailedEvents += groupEventCount;
                                   if (group.unit !== undefined) {
                                     failedStreams.add(group.unit.streamOwner);
                                     group.unit.onDeferredFailure(
                                       Cause.fail(
                                         new ProviderCommitBatch.CommitBatchError({
                                           cause: new EventSinkWriteError({
-                                            eventCount: group.writes.length,
+                                            eventCount: groupEventCount,
                                             cause: Cause.squash(exit.cause),
                                           }),
                                         }),
@@ -1691,6 +1733,23 @@ const layerBase: Layer.Layer<
                       );
                     recordCommitted(flushed);
                   }
+                  staging.materialized = true;
+                  staging.rebaseCurrentUnitSnapshot?.({
+                    failedEvents: priorFailedEvents,
+                    failedWrites: priorFailedWrites,
+                    rebuiltTouches: priorRebuiltTouches,
+                  });
+                  if (
+                    staging.currentUnit !== undefined &&
+                    !staging.currentUnit.streamOwner.active
+                  ) {
+                    return yield* new ProviderCommitBatch.CommitBatchError({
+                      cause: new EventSinkWriteError({
+                        eventCount: current.filter((entry) => entry.kind === "event").length,
+                        cause: "Provider stream already failed earlier in batch.",
+                      }),
+                    });
+                  }
                   if (staging.currentUnit?.isolated === true) {
                     yield* tx.inTransaction(sql.unsafe("SAVEPOINT effect_sql_unit"));
                     staging.unitSavepoint = true;
@@ -1700,31 +1759,57 @@ const layerBase: Layer.Layer<
                       executeStagedWrites(current, sql.batch, { includeTouches: false }),
                     );
                     recordCommitted(flushed);
+                    for (const entry of current) {
+                      if (entry.kind === "event" && entry.threadTouch !== undefined) {
+                        batch.projection.threadTouches.set(
+                          entry.threadTouch[0],
+                          entry.threadTouch[1],
+                        );
+                      }
+                    }
                   }
-                  staging.materialized = true;
                 }),
               };
-              const stagedBatch: ProviderBatchPublication = { ...batch, staging };
+              const positionCoordinator: TurnItemPositionStore.ProviderBatchPositionCoordinator = {
+                stageWrites: (statements) => {
+                  if (staging.materialized) return false;
+                  staging.staged.push({
+                    kind: "position",
+                    statements,
+                    unit: staging.currentUnit,
+                    unitIndex: staging.currentUnitIndex,
+                  });
+                  return true;
+                },
+                inTransaction: (effect) =>
+                  Effect.suspend(() =>
+                    staging.materialized
+                      ? staging.tx.inTransaction(effect)
+                      : staging.materialize.pipe(Effect.andThen(staging.tx.inTransaction(effect))),
+                  ),
+              };
+              batch.staging = staging;
               yield* restore(
                 work.pipe(
-                  Effect.provideService(CurrentProviderBatch, stagedBatch),
+                  Effect.provideService(CurrentProviderBatch, batch),
                   Effect.provideService(
                     ProjectionStore.ProviderBatchProjectionState,
-                    stagedBatch.projection,
+                    batch.projection,
+                  ),
+                  Effect.provideService(
+                    TurnItemPositionStore.ProviderBatchPositionState,
+                    positionCoordinator,
                   ),
                 ),
               );
-              batch.eventCount = stagedBatch.eventCount;
-              batch.writeCount = stagedBatch.writeCount;
               if (staging.materialized) {
-                yield* tx.inTransaction(
-                  ProjectionStore.finishProviderBatch(sql, stagedBatch.projection),
-                );
+                yield* tx.inTransaction(ProjectionStore.finishProviderBatch(sql, batch.projection));
                 yield* takeLane;
                 yield* tx.commitTransaction;
-                return { kind: "materialized" as const, publish: stagedBatch.publish };
+                return { kind: "materialized" as const, publish: batch.publish };
               }
               if (staging.staged.length === 0) {
+                yield* tx.commitTransaction;
                 return {
                   kind: "staged" as const,
                   committed: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -1752,24 +1837,27 @@ const layerBase: Layer.Layer<
                       const succeeded: Array<OrchestrationV2StoredEvent> = [];
                       const failedStreams = new Set<object>();
                       for (const group of groups) {
+                        const groupEventCount = group.writes.filter(
+                          (entry) => entry.kind === "event",
+                        ).length;
                         if (group.unit !== undefined && failedStreams.has(group.unit.streamOwner)) {
-                          batch.writeCount -= group.writes.length;
-                          batch.eventCount -= group.writes.length;
+                          batch.writeCount -= groupEventCount;
+                          batch.eventCount -= groupEventCount;
                           continue;
                         }
                         const exit = yield* runAtomic(group.writes).pipe(Effect.exit);
                         if (exit._tag === "Success") {
                           succeeded.push(...exit.value);
                         } else {
-                          batch.writeCount -= group.writes.length;
-                          batch.eventCount -= group.writes.length;
+                          batch.writeCount -= groupEventCount;
+                          batch.eventCount -= groupEventCount;
                           if (group.unit !== undefined) {
                             failedStreams.add(group.unit.streamOwner);
                             group.unit.onDeferredFailure(
                               Cause.fail(
                                 new ProviderCommitBatch.CommitBatchError({
                                   cause: new EventSinkWriteError({
-                                    eventCount: group.writes.length,
+                                    eventCount: groupEventCount,
                                     cause: Cause.squash(exit.cause),
                                   }),
                                 }),
@@ -1782,6 +1870,7 @@ const layerBase: Layer.Layer<
                     }),
                 ),
               );
+              yield* tx.commitTransaction;
               return { kind: "staged" as const, committed };
             }),
           ),
@@ -1818,11 +1907,11 @@ const layerBase: Layer.Layer<
       ) {
         const batch = yield* CurrentProviderBatch;
         const staging = batch?.staging;
-        const publicationCount = batch?.publish.length ?? 0;
-        const eventCount = batch?.eventCount ?? 0;
-        const writeCount = batch?.writeCount ?? 0;
-        const projectedSequence = batch?.projection.projectedSequence;
-        const threadTouches = new Map(batch?.projection.threadTouches);
+        let publicationCount = batch?.publish.length ?? 0;
+        let eventCount = batch?.eventCount ?? 0;
+        let writeCount = batch?.writeCount ?? 0;
+        let projectedSequence = batch?.projection.projectedSequence;
+        let threadTouches = new Map(batch?.projection.threadTouches);
         const restoreBatchState = Effect.sync(() => {
           if (batch !== undefined) {
             batch.publish.length = publicationCount;
@@ -1846,10 +1935,22 @@ const layerBase: Layer.Layer<
           );
         }
         staging.currentUnitIndex++;
-        const stagedCount = staging.staged.length;
+        let savedStaged = staging.staged.slice();
         staging.currentUnit = unit;
-        staging.currentUnitStart = stagedCount;
+        staging.currentUnitStart = savedStaged.length;
         staging.unitSavepoint = false;
+        staging.rebaseCurrentUnitSnapshot = (prior) => {
+          savedStaged = [];
+          if (batch !== undefined) {
+            publicationCount = batch.publish.length;
+            eventCount -= prior.failedEvents;
+            writeCount -= prior.failedWrites;
+            projectedSequence = batch.projection.projectedSequence;
+            if (prior.rebuiltTouches) {
+              threadTouches = new Map(batch.projection.threadTouches);
+            }
+          }
+        };
         const runWork = staging.materialized
           ? unit.isolated
             ? staging.tx.inTransaction(sql.withTransaction(work))
@@ -1865,7 +1966,7 @@ const layerBase: Layer.Layer<
           ),
           Effect.onError(() =>
             Effect.suspend(() => {
-              staging.staged.length = stagedCount;
+              staging.staged.splice(0, staging.staged.length, ...savedStaged);
               if (!staging.unitSavepoint) return restoreBatchState;
               staging.unitSavepoint = false;
               return staging.tx
@@ -1882,6 +1983,7 @@ const layerBase: Layer.Layer<
           Effect.ensuring(
             Effect.sync(() => {
               staging.currentUnit = undefined;
+              staging.rebaseCurrentUnitSnapshot = undefined;
             }),
           ),
           Effect.mapError((cause) =>
