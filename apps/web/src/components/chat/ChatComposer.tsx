@@ -3265,7 +3265,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     sideChat: props.sideChatAvailable === true || (props.sideChatDisabledReason ?? null) !== null,
     usageLimits: props.onUsageLimitsCommand !== undefined,
     codexFeedback: codexFeedbackOffered,
-    fork: !isEditingQueuedMessage && !activePendingApproval && !activePendingUserInput,
+    fork:
+      !isEditingQueuedMessage &&
+      pendingApprovals.length === 0 &&
+      incomingPendingUserInputs.length === 0,
     freshSession: props.onFreshSession !== undefined,
   });
   // `/feedback` runs with a pending reply too, which then stays in the bar.

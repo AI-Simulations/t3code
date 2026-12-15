@@ -144,6 +144,7 @@ import {
   isCompleteTurnItemRow,
   shouldShowLoadEarlierControl,
   type CodexFeedbackSubmission,
+  resolveLatestForkTarget,
 } from "@t3tools/client-runtime/state/threads";
 import {
   parseScopedThreadKey,
@@ -309,6 +310,7 @@ import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { holdBrowserTraceUploads } from "../state/browserTraceUpload";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
+import { FORK_UNAVAILABLE } from "@t3tools/client-runtime/state/composer-dispatch";
 import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import {
   resolveProviderSkillsForCwd,
@@ -3454,15 +3456,21 @@ export default function ChatView(props: ChatViewProps) {
       composerDraftTarget,
       setThreadError,
     });
-  const forkTarget = useAtomValue(
-    environmentThreadDetails.latestForkTargetAtom(
-      canRunThreadCommand && canOperateThread && !embedded && !activeEnvironmentUnavailable
-        ? routeThreadDetailRef
-        : null,
-    ),
+  const forkTargetAtom = environmentThreadDetails.latestForkTargetAtom(
+    canRunThreadCommand && canOperateThread && !embedded && !activeEnvironmentUnavailable
+      ? routeThreadDetailRef
+      : null,
   );
-  const forkLatest = useStableCallback(() => {
-    if (forkTarget) void onForkFromRunStable(forkTarget);
+  const forkTarget = useAtomValue(forkTargetAtom);
+  const forkLatest = useStableCallback(async () => {
+    const target = await resolveLatestForkTarget(
+      appAtomRegistry,
+      forkTargetAtom,
+      threadEnvironment.loadEarlierHistory,
+    );
+    if (currentRouteThreadKeyRef.current !== routeThreadKey) return;
+    if (target) await onForkFromRunStable(target);
+    else toastManager.add({ type: "info", title: messages(FORK_UNAVAILABLE) });
   });
   const onForkLatest = forkTarget ? forkLatest : undefined;
   const onCompactContext = () => {
