@@ -62,6 +62,11 @@ export function barColor(driver: ServerProvider["driver"]): string {
   return presentation?.color ?? "var(--foreground)";
 }
 
+export function usageLevelColor(usedPercent: number): string {
+  const used = Math.min(100, Math.max(0, usedPercent));
+  return `oklch(0.7 0.17 ${145 - used * 1.2})`;
+}
+
 export function providersWithUsage(
   totals: readonly {
     readonly provider: UsageProviderKind;

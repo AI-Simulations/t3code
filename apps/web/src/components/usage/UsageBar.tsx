@@ -13,6 +13,7 @@ import { useGT } from "gt-react";
 import {
   CalendarDaysIcon,
   CalendarRangeIcon,
+  CheckIcon,
   Clock3Icon,
   GaugeIcon,
   type LucideIcon,
@@ -22,12 +23,15 @@ import { updateClientSettings, useClientSettings } from "../../hooks/useSettings
 import { environmentPresentations } from "../../state/presentation";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
-import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
+import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { selectUsageWindows, usageWindowLabel } from "./selectUsageWindows";
-import { barColor } from "./usageProviders";
+import { usageLevelColor } from "./usageProviders";
 
+const MAX_PROVIDERS = 4;
 const Period = Schema.Literals(["both", "session", "weekly"]);
+const Drivers = Schema.Array(Schema.String);
 
 const isPeriod = Schema.is(Period);
 const poolsAtom = Atom.make((get) =>
@@ -54,54 +58,113 @@ export function UsageBar() {
 function UsageWindowStat({
   window,
   showUsed,
-  color,
+  compact,
 }: {
   readonly window: LimitPoolWindow;
   readonly showUsed: boolean;
-  readonly color: string;
+  readonly compact: boolean;
 }) {
   const gt = useGT();
   const percent = usageLimitDisplayPercent(window.remainingPercent, showUsed);
+  const level = usageLevelColor(100 - window.remainingPercent);
   const label = usageWindowLabel(window);
   const Icon = WINDOW_ICONS[window.kind];
-  return (
-    <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1">
+  const stat = (
+    <span
+      className={
+        compact
+          ? "inline-flex items-center gap-1"
+          : "inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1"
+      }
+    >
       <Icon className="size-3.5 shrink-0 text-muted-foreground/80" aria-hidden />
-      <span className="text-muted-foreground">{label}</span>
+      <span className={compact ? "sr-only" : "text-muted-foreground"}>{label}</span>
       <span
         aria-hidden
-        className="relative hidden h-1.5 w-9 overflow-hidden rounded-full bg-foreground/10 sm:block"
+        className={`relative hidden h-1.5 overflow-hidden rounded-full bg-foreground/10 sm:block ${compact ? "w-6" : "w-9"}`}
       >
         <span
           className="absolute inset-y-0 left-0 rounded-full"
-          style={{ width: `${percent}%`, backgroundColor: color }}
+          style={{
+            width: `${percent}%`,
+            backgroundImage: `linear-gradient(90deg, ${usageLevelColor(0)}, ${level})`,
+          }}
         />
       </span>
-      <strong className="font-semibold text-foreground">{percent}%</strong>
+      <strong
+        className="font-semibold"
+        style={{ color: `color-mix(in oklab, ${level} 70%, var(--foreground))` }}
+      >
+        {percent}%
+      </strong>
       <span className="sr-only">{showUsed ? gt`used` : gt`left`}</span>
     </span>
   );
+  if (!compact) return stat;
+  return (
+    <Tooltip>
+      <TooltipTrigger render={stat} />
+      <TooltipPopup side="top">{label}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
+function PoolWindows({
+  pool,
+  period,
+  showUsed,
+  compact,
+}: {
+  readonly pool: LimitPool;
+  readonly period: "both" | "session" | "weekly";
+  readonly showUsed: boolean;
+  readonly compact: boolean;
+}) {
+  const gt = useGT();
+  const windows = selectUsageWindows(displayLimitWindows(pool), period);
+  if (windows.length === 0) {
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1">
+        <GaugeIcon className="size-3.5" aria-hidden />
+        {gt`Unavailable`}
+      </span>
+    );
+  }
+  return windows.map((window) => (
+    <UsageWindowStat
+      key={JSON.stringify([window.kind, window.id])}
+      window={window}
+      showUsed={showUsed}
+      compact={compact}
+    />
+  ));
 }
 
 export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool[] }) {
   const gt = useGT();
-  const [driver, setDriver] = useLocalStorage("usage-bar-provider", "", Schema.String);
+  const [legacyDriver] = useLocalStorage("usage-bar-provider", "", Schema.String);
+  const [drivers, setDrivers] = useLocalStorage("usage-bar-providers", [], Drivers);
   const [period, setPeriod] = useLocalStorage("usage-bar-period", "both", Period);
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
-  const pool = pools.find((entry) => entry.driver === driver) ?? pools[0];
-  const windows = pool ? selectUsageWindows(displayLimitWindows(pool), period) : [];
-  const color = pool ? barColor(pool.driver) : "var(--foreground)";
-  const selectedLabel = pool ? providerLabel(pool.driver) : null;
+  const chosen = drivers
+    .flatMap((driver) => pools.filter((pool) => pool.driver === driver))
+    .slice(0, MAX_PROVIDERS);
+  const fallback = pools.find((pool) => pool.driver === legacyDriver) ?? pools[0];
+  const selected = chosen.length > 0 ? chosen : fallback ? [fallback] : [];
+  const selectedDrivers = selected.map((pool) => String(pool.driver));
+  const compact = selected.length > 1;
+  const single = selected.length === 1 ? selected[0] : undefined;
 
   return (
     <div className="flex shrink-0 justify-end border-t border-border/60 bg-background px-3 py-1.5 text-xs text-muted-foreground tabular-nums">
       <div className="flex max-w-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:overflow-visible">
-        {pool && selectedLabel ? (
+        {selected.length > 0 ? (
           <>
             <Select
-              value={pool.driver}
-              onValueChange={(value) => {
-                if (value !== null) setDriver(value);
+              multiple
+              value={selectedDrivers}
+              onValueChange={(values) => {
+                if (values.length > 0 && values.length <= MAX_PROVIDERS) setDrivers(values);
               }}
             >
               <SelectTrigger
@@ -110,21 +173,33 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                 variant="ghost"
                 className="h-7 w-auto max-w-40 shrink-0"
               >
-                <ProviderInstanceIcon
-                  driverKind={pool.driver}
-                  displayName={selectedLabel}
-                  className="size-4"
-                  iconClassName="size-4"
-                />
-                <SelectValue>
-                  <span className="font-medium text-foreground">{selectedLabel}</span>
-                </SelectValue>
+                <span className="flex items-center gap-1">
+                  {selected.map((pool) => (
+                    <ProviderInstanceIcon
+                      key={pool.driver}
+                      driverKind={pool.driver}
+                      displayName={providerLabel(pool.driver)}
+                      className="size-4 rounded-full bg-background"
+                      iconClassName="size-4"
+                    />
+                  ))}
+                </span>
+                {single ? (
+                  <span className="truncate font-medium text-foreground">
+                    {providerLabel(single.driver)}
+                  </span>
+                ) : null}
               </SelectTrigger>
-              <SelectPopup side="top" align="end" alignItemWithTrigger={false} className="min-w-44">
+              <SelectPopup side="top" align="end" alignItemWithTrigger={false} className="min-w-48">
                 {pools.map((entry) => {
                   const label = providerLabel(entry.driver);
+                  const isSelected = selectedDrivers.includes(entry.driver);
                   return (
-                    <SelectItem key={entry.driver} value={entry.driver}>
+                    <SelectItem
+                      key={entry.driver}
+                      value={entry.driver}
+                      disabled={!isSelected && selected.length >= MAX_PROVIDERS}
+                    >
                       <span className="flex min-w-0 items-center gap-2">
                         <ProviderInstanceIcon
                           driverKind={entry.driver}
@@ -132,7 +207,11 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                           className="size-4"
                           iconClassName="size-4"
                         />
-                        <span className="truncate">{label}</span>
+                        <span className="flex-1 truncate">{label}</span>
+                        <CheckIcon
+                          aria-hidden
+                          className={isSelected ? "size-3.5" : "invisible size-3.5"}
+                        />
                       </span>
                     </SelectItem>
                   );
@@ -141,21 +220,29 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
             </Select>
             <span aria-hidden className="h-4 w-px shrink-0 bg-border/70" />
             <div className="flex min-w-0 items-center gap-1.5 max-sm:shrink-0 sm:overflow-x-auto sm:[scrollbar-width:none] sm:[&::-webkit-scrollbar]:hidden">
-              {windows.length === 0 ? (
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1">
-                  <GaugeIcon className="size-3.5" aria-hidden />
-                  {gt`Unavailable`}
-                </span>
-              ) : (
-                windows.map((window) => (
-                  <UsageWindowStat
-                    key={JSON.stringify([window.kind, window.id])}
-                    window={window}
-                    showUsed={showUsed}
-                    color={color}
-                  />
-                ))
-              )}
+              {compact ? (
+                selected.map((pool) => {
+                  const label = providerLabel(pool.driver);
+                  return (
+                    <span
+                      key={pool.driver}
+                      role="group"
+                      aria-label={label}
+                      className="inline-flex shrink-0 items-center gap-2 rounded-md bg-foreground/[0.045] px-2 py-1"
+                    >
+                      <ProviderInstanceIcon
+                        driverKind={pool.driver}
+                        displayName={label}
+                        className="size-3.5"
+                        iconClassName="size-3.5"
+                      />
+                      <PoolWindows pool={pool} period={period} showUsed={showUsed} compact />
+                    </span>
+                  );
+                })
+              ) : single ? (
+                <PoolWindows pool={single} period={period} showUsed={showUsed} compact={false} />
+              ) : null}
             </div>
             <span aria-hidden className="h-4 w-px shrink-0 bg-border/70" />
             <ToggleGroup

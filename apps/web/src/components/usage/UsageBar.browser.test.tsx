@@ -1,7 +1,7 @@
 import { ProviderDriverKind, type ServerProviderUsageWindow } from "@t3tools/contracts";
 import { collectLimitPools, type LimitAccount } from "@t3tools/shared/usageLimits";
 import { expect, it } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { render } from "../../../test/render";
 import { UsageBarControls } from "./UsageBar";
@@ -71,6 +71,18 @@ const accounts = [
     },
   ]),
   account("cursor", [{ kind: "other", label: "Overall", id: "totalPercentUsed", usedPercent: 25 }]),
+  account("claudeAgent", [
+    {
+      kind: "session",
+      label: "Session",
+      id: "five_hour",
+      usedPercent: 90,
+      windowDurationMins: 300,
+    },
+  ]),
+  account("opencode", [
+    { kind: "weekly", label: "Weekly", id: "weekly", usedPercent: 5, windowDurationMins: 10_080 },
+  ]),
 ];
 const pools = collectLimitPools(accounts, NOW);
 
@@ -92,6 +104,8 @@ it("switches providers with icons, shows Antigravity, and filters and inverts us
   expect(antigravity.element().querySelector("svg")).not.toBeNull();
   expect(grokBuild.element().querySelector("[data-provider-package-icon]")).not.toBeNull();
   await antigravity.click();
+  await page.getByRole("option", { name: "Codex" }).click();
+  await userEvent.keyboard("{Escape}");
 
   await expect.element(provider.getByText("Antigravity")).toBeVisible();
   await expect.element(screen.getByText("Claude & GPT 5h")).toBeVisible();
@@ -122,9 +136,39 @@ it("switches providers with icons, shows Antigravity, and filters and inverts us
 
   await provider.click();
   await grokBuild.click();
+  await antigravity.click();
+  await userEvent.keyboard("{Escape}");
   await expect.element(screen.getByText("Unavailable")).toBeVisible();
   await windows.getByRole("button", { name: "Both" }).click();
   await expect.element(screen.getByText("75%")).toBeVisible();
+});
+
+it("colors usage from green to red and compacts up to four providers", async () => {
+  localStorage.clear();
+  await page.viewport(1440, 900);
+  await using screen = await render(<UsageBarControls pools={pools} />);
+
+  const fresh = getComputedStyle(screen.getByText("65%").element()).color;
+  const spent = getComputedStyle(screen.getByText("40%").element()).color;
+  expect(fresh).not.toBe(spent);
+
+  const provider = screen.getByRole("combobox", { name: "Usage provider" });
+  await provider.click();
+  for (const name of [/Antigravity/, /Claude/, /OpenCode/i]) {
+    await page.getByRole("option", { name }).click();
+  }
+  await expect
+    .element(page.getByRole("option", { name: "Grok Build" }))
+    .toHaveAttribute("data-disabled");
+  await userEvent.keyboard("{Escape}");
+
+  for (const name of [/Codex/, /Antigravity/, /Claude/, /OpenCode/i]) {
+    await expect.element(screen.getByRole("group", { name })).toBeVisible();
+  }
+  await expect
+    .element(screen.getByRole("group", { name: /Claude/ }).getByText("10%"))
+    .toBeVisible();
+  await expect.element(provider.getByText("Codex")).not.toBeInTheDocument();
 });
 
 it("keeps the bar controls reachable at phone width", async () => {
