@@ -77,7 +77,7 @@ function UsageWindowStat({
     <span
       className={
         compact
-          ? "inline-flex items-center gap-1.5"
+          ? "inline-flex items-center gap-1"
           : "inline-flex items-center gap-2 rounded-md bg-foreground/[0.045] px-2.5 py-1"
       }
     >
@@ -173,7 +173,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
 
   return (
     <div className="flex shrink-0 justify-end border-t border-border/60 bg-background px-3 py-2 text-xs text-muted-foreground tabular-nums">
-      <div className="flex max-w-full min-w-0 items-center gap-3 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:overflow-visible">
+      <div className="flex max-w-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:overflow-visible">
         {selected.length > 0 ? (
           <>
             <Select
@@ -189,17 +189,16 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                 variant="ghost"
                 className="h-7 w-auto max-w-40 shrink-0"
               >
-                <span className="flex items-center gap-1">
-                  {selected.map((pool) => (
-                    <ProviderInstanceIcon
-                      key={pool.driver}
-                      driverKind={pool.driver}
-                      displayName={providerLabel(pool.driver)}
-                      className="size-4 rounded-full bg-background"
-                      iconClassName="size-4"
-                    />
-                  ))}
-                </span>
+                {single ? (
+                  <ProviderInstanceIcon
+                    driverKind={single.driver}
+                    displayName={providerLabel(single.driver)}
+                    className="size-4"
+                    iconClassName="size-4"
+                  />
+                ) : (
+                  <GaugeIcon aria-hidden className="size-4" />
+                )}
                 {single ? (
                   <span className="truncate font-medium text-foreground">
                     {providerLabel(single.driver)}
@@ -244,7 +243,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                       key={pool.driver}
                       role="group"
                       aria-label={label}
-                      className="inline-flex shrink-0 items-center gap-2.5 rounded-md bg-foreground/[0.045] px-2.5 py-1"
+                      className="inline-flex shrink-0 items-center gap-2 rounded-md bg-foreground/[0.045] px-2 py-1"
                     >
                       <ProviderInstanceIcon
                         driverKind={pool.driver}
