@@ -1,3 +1,4 @@
+import { UsageBar } from "./usage/UsageBar";
 import { useAtomValue } from "@effect/atom-react";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import type { KeybindingCommand, ScopedThreadRef } from "@t3tools/contracts";
@@ -165,6 +166,7 @@ function ThreadPopoutWindow({ popout }: { readonly popout: ThreadPopout }) {
                   routeKind="server"
                 />
               </ComposerHandleContext>
+              <UsageBar />
             </SharedTooltipProvider>
           </PortalContainerContext>
         </OwnerWindowContext>
