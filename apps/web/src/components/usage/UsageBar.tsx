@@ -17,6 +17,7 @@ import {
   Clock3Icon,
   GaugeIcon,
   type LucideIcon,
+  PercentIcon,
 } from "lucide-react";
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
@@ -24,6 +25,7 @@ import { environmentPresentations } from "../../state/presentation";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { providerClients } from "../settings/providerDriverMeta";
 import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
+import { Toggle as ToggleButton } from "../ui/toggle";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { selectUsageWindows, usageWindowLabel } from "./selectUsageWindows";
@@ -59,10 +61,12 @@ function UsageWindowStat({
   window,
   showUsed,
   compact,
+  numbersOnly,
 }: {
   readonly window: LimitPoolWindow;
   readonly showUsed: boolean;
   readonly compact: boolean;
+  readonly numbersOnly: boolean;
 }) {
   const gt = useGT();
   const percent = usageLimitDisplayPercent(window.remainingPercent, showUsed);
@@ -78,10 +82,10 @@ function UsageWindowStat({
       }
     >
       <Icon className="size-3.5 shrink-0 text-muted-foreground/80" aria-hidden />
-      <span className={compact ? "sr-only" : "text-muted-foreground"}>{label}</span>
+      <span className={compact || numbersOnly ? "sr-only" : "text-muted-foreground"}>{label}</span>
       <span
         aria-hidden
-        className={`relative hidden h-1.5 overflow-hidden rounded-full bg-foreground/10 sm:block ${compact ? "w-10" : "w-16"}`}
+        className={`relative h-1.5 ${numbersOnly ? "hidden" : "hidden sm:block"} overflow-hidden rounded-full bg-foreground/10 ${compact ? "w-10" : "w-16"}`}
       >
         <span
           className="absolute inset-y-0 left-0 rounded-full"
@@ -104,7 +108,7 @@ function UsageWindowStat({
       </span>
     </span>
   );
-  if (!compact) return stat;
+  if (!compact && !numbersOnly) return stat;
   return (
     <Tooltip>
       <TooltipTrigger render={stat} />
@@ -118,11 +122,13 @@ function PoolWindows({
   period,
   showUsed,
   compact,
+  numbersOnly,
 }: {
   readonly pool: LimitPool;
   readonly period: "both" | "session" | "weekly";
   readonly showUsed: boolean;
   readonly compact: boolean;
+  readonly numbersOnly: boolean;
 }) {
   const gt = useGT();
   const windows = selectUsageWindows(displayLimitWindows(pool), period);
@@ -140,6 +146,7 @@ function PoolWindows({
       window={window}
       showUsed={showUsed}
       compact={compact}
+      numbersOnly={numbersOnly}
     />
   ));
 }
@@ -149,6 +156,11 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
   const [legacyDriver] = useLocalStorage("usage-bar-provider", "", Schema.String);
   const [drivers, setDrivers] = useLocalStorage("usage-bar-providers", [], Drivers);
   const [period, setPeriod] = useLocalStorage("usage-bar-period", "both", Period);
+  const [numbersOnly, setNumbersOnly] = useLocalStorage(
+    "usage-bar-numbers-only",
+    false,
+    Schema.Boolean,
+  );
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
   const chosen = drivers
     .flatMap((driver) => pools.filter((pool) => pool.driver === driver))
@@ -240,12 +252,24 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                         className="size-3.5"
                         iconClassName="size-3.5"
                       />
-                      <PoolWindows pool={pool} period={period} showUsed={showUsed} compact />
+                      <PoolWindows
+                        pool={pool}
+                        period={period}
+                        showUsed={showUsed}
+                        compact
+                        numbersOnly={numbersOnly}
+                      />
                     </span>
                   );
                 })
               ) : single ? (
-                <PoolWindows pool={single} period={period} showUsed={showUsed} compact={false} />
+                <PoolWindows
+                  pool={single}
+                  period={period}
+                  showUsed={showUsed}
+                  compact={false}
+                  numbersOnly={numbersOnly}
+                />
               ) : null}
             </div>
             <span aria-hidden className="h-4 w-px shrink-0 bg-border/70" />
@@ -284,6 +308,16 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                 {gt({ context: "toggle: show the share of the usage quota consumed" })`Used`}
               </Toggle>
             </ToggleGroup>
+            <ToggleButton
+              aria-label={gt`Show percentages only`}
+              className="shrink-0"
+              size="xs"
+              variant="ghost"
+              pressed={numbersOnly}
+              onPressedChange={(pressed) => setNumbersOnly(pressed)}
+            >
+              <PercentIcon className="size-3.5" aria-hidden />
+            </ToggleButton>
           </>
         ) : (
           <span className="inline-flex items-center gap-1.5 px-1 py-1">

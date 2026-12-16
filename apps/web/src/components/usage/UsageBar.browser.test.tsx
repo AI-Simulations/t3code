@@ -171,6 +171,20 @@ it("colors usage from green to red and compacts up to four providers", async () 
   await expect.element(provider.getByText("Codex")).not.toBeInTheDocument();
 });
 
+it("shows only percentages when toggled", async () => {
+  localStorage.clear();
+  await page.viewport(1440, 900);
+  await using screen = await render(<UsageBarControls pools={pools} />);
+  await expect.element(screen.getByText("5h", { exact: true }).first()).toBeVisible();
+
+  await screen.getByRole("button", { name: "Show percentages only" }).click();
+  await expect.element(screen.getByText("65%")).toBeVisible();
+  await expect
+    .element(screen.getByRole("button", { name: "Show percentages only" }))
+    .toHaveAttribute("aria-pressed", "true");
+  expect(localStorage.getItem("usage-bar-numbers-only")).toBe("true");
+});
+
 it("keeps the bar controls reachable at phone width", async () => {
   await page.viewport(390, 844);
   await using screen = await render(<UsageBarControls pools={pools} />);
