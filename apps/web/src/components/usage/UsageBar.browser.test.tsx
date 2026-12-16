@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind, type ServerProviderUsageWindow } from "@t3tools/contracts";
 import { collectLimitPools, type LimitAccount } from "@t3tools/shared/usageLimits";
 import { expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
@@ -6,45 +6,130 @@ import "~/index.css";
 import { render } from "../../../test/render";
 import { UsageBarControls } from "./UsageBar";
 
-const accounts = ["codex", "cursor"].map((driver, index): LimitAccount => ({
-  key: driver,
-  driver: ProviderDriverKind.make(driver),
-  displayName: null,
-  email: undefined,
-  plan: undefined,
-  accentColor: undefined,
-  environments: [],
-  sourceLabel: null,
-  redeem: null,
-  limits: {
-    checkedAt: "2026-12-15T12:00:00Z",
-    windows: [
-      {
-        kind: "session",
-        label: "Session",
-        id: "a",
-        usedPercent: 35 - index,
-        windowDurationMins: 300,
-      },
-      { kind: "weekly", label: "Weekly", id: "b", usedPercent: 60 },
-    ],
-  },
-}));
+const NOW = Date.parse("2026-12-15T12:00:00Z");
 
-it("switches providers and filters usage without changing threads", async () => {
+function account(driver: string, windows: ReadonlyArray<ServerProviderUsageWindow>): LimitAccount {
+  return {
+    key: driver,
+    driver: ProviderDriverKind.make(driver),
+    displayName: null,
+    email: undefined,
+    plan: undefined,
+    accentColor: undefined,
+    environments: [],
+    sourceLabel: null,
+    redeem: null,
+    limits: { checkedAt: "2026-12-15T12:00:00Z", windows },
+  };
+}
+
+const accounts = [
+  account("codex", [
+    {
+      kind: "session",
+      label: "Session",
+      id: "primary",
+      usedPercent: 35,
+      windowDurationMins: 300,
+    },
+    {
+      kind: "weekly",
+      label: "Weekly",
+      id: "secondary",
+      usedPercent: 60,
+      windowDurationMins: 10_080,
+    },
+  ]),
+  account("antigravity", [
+    {
+      kind: "session",
+      label: "Session",
+      id: "gemini-5h",
+      usedPercent: 20,
+      windowDurationMins: 300,
+    },
+    {
+      kind: "weekly",
+      label: "Weekly",
+      id: "gemini-weekly",
+      usedPercent: 55,
+      windowDurationMins: 10_080,
+    },
+    {
+      kind: "session",
+      label: "Claude and GPT session",
+      id: "3p-5h",
+      usedPercent: 0,
+      windowDurationMins: 300,
+    },
+    {
+      kind: "weekly",
+      label: "Claude and GPT weekly",
+      id: "3p-weekly",
+      usedPercent: 10,
+      windowDurationMins: 10_080,
+    },
+  ]),
+  account("cursor", [{ kind: "other", label: "Overall", id: "totalPercentUsed", usedPercent: 25 }]),
+];
+const pools = collectLimitPools(accounts, NOW);
+
+it("switches providers with icons, shows Antigravity, and filters and inverts usage", async () => {
+  await page.viewport(1440, 900);
+  await using screen = await render(<UsageBarControls pools={pools} />);
+
+  const provider = screen.getByRole("combobox", { name: "Usage provider" });
+  await expect.element(provider).toBeVisible();
+  expect(provider.element().querySelector("svg")).not.toBeNull();
+  await expect.element(screen.getByText("65%")).toBeVisible();
+  await expect.element(screen.getByText("40%")).toBeVisible();
+
+  await provider.click();
+  const antigravity = page.getByRole("option", { name: "Antigravity" });
+  const grokBuild = page.getByRole("option", { name: "Grok Build" });
+  await expect.element(antigravity).toBeVisible();
+  await expect.element(grokBuild).toBeVisible();
+  expect(antigravity.element().querySelector("svg")).not.toBeNull();
+  expect(grokBuild.element().querySelector("[data-provider-package-icon]")).not.toBeNull();
+  await antigravity.click();
+
+  await expect.element(provider.getByText("Antigravity")).toBeVisible();
+  await expect.element(screen.getByText("Claude & GPT 5h")).toBeVisible();
+  await expect.element(screen.getByText("Claude & GPT weekly")).toBeVisible();
+  await expect.element(screen.getByText("80%")).toBeVisible();
+  await expect.element(screen.getByText("45%")).toBeVisible();
+  await expect.element(screen.getByText("100%")).toBeVisible();
+  await expect.element(screen.getByText("90%")).toBeVisible();
+
+  const windows = screen.getByRole("group", { name: "Usage windows" });
+  await windows.getByRole("button", { name: "5h" }).click();
+  await expect.element(screen.getByText("Claude & GPT weekly")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("45%")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("80%")).toBeVisible();
+  await expect.element(screen.getByText("100%")).toBeVisible();
+
+  await windows.getByRole("button", { name: "Weekly" }).click();
+  await expect.element(screen.getByText("Claude & GPT 5h")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("45%")).toBeVisible();
+  await expect.element(screen.getByText("90%")).toBeVisible();
+
+  await screen.getByRole("button", { name: "Show usage consumed" }).click();
+  await expect.element(screen.getByText("55%")).toBeVisible();
+  await expect.element(screen.getByText("10%")).toBeVisible();
+  await expect.element(screen.getByText("45%")).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Show remaining usage" }).click();
+  await expect.element(screen.getByText("45%")).toBeVisible();
+
+  await provider.click();
+  await grokBuild.click();
+  await expect.element(screen.getByText("Unavailable")).toBeVisible();
+  await windows.getByRole("button", { name: "Both" }).click();
+  await expect.element(screen.getByText("75%")).toBeVisible();
+});
+
+it("keeps the bar controls reachable at phone width", async () => {
   await page.viewport(390, 844);
-  await using _screen = await render(
-    <UsageBarControls pools={collectLimitPools(accounts, Date.parse("2026-12-15T12:00:00Z"))} />,
-  );
-  await expect.element(page.getByText("5h")).toBeVisible();
-  await expect.element(page.getByText("65%")).toBeVisible();
-  await expect.element(page.getByText("40%")).toBeVisible();
-  await page.getByLabelText("Usage provider").selectOptions("cursor");
-  await expect.element(page.getByText("66%")).toBeVisible();
-  await page.getByLabelText("Usage windows").selectOptions("weekly");
-  await expect.element(page.getByText("66%")).not.toBeInTheDocument();
-  await expect.element(page.getByText("40%")).toBeVisible();
-  await page.getByRole("button", { name: "Show usage consumed" }).click();
-  await expect.element(page.getByText("60%")).toBeVisible();
-  await page.getByRole("button", { name: "Show remaining usage" }).click();
+  await using screen = await render(<UsageBarControls pools={pools} />);
+  await expect.element(screen.getByRole("combobox", { name: "Usage provider" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Show usage consumed" })).toBeVisible();
 });
