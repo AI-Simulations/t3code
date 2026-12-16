@@ -73,15 +73,15 @@ function UsageWindowStat({
     <span
       className={
         compact
-          ? "inline-flex items-center gap-1"
-          : "inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1"
+          ? "inline-flex items-center gap-1.5"
+          : "inline-flex items-center gap-2 rounded-md bg-foreground/[0.045] px-2.5 py-1"
       }
     >
       <Icon className="size-3.5 shrink-0 text-muted-foreground/80" aria-hidden />
       <span className={compact ? "sr-only" : "text-muted-foreground"}>{label}</span>
       <span
         aria-hidden
-        className={`relative hidden h-1.5 overflow-hidden rounded-full bg-foreground/10 sm:block ${compact ? "w-6" : "w-9"}`}
+        className={`relative hidden h-1.5 overflow-hidden rounded-full bg-foreground/10 sm:block ${compact ? "w-10" : "w-16"}`}
       >
         <span
           className="absolute inset-y-0 left-0 rounded-full"
@@ -156,8 +156,8 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
   const single = selected.length === 1 ? selected[0] : undefined;
 
   return (
-    <div className="flex shrink-0 justify-end border-t border-border/60 bg-background px-3 py-1.5 text-xs text-muted-foreground tabular-nums">
-      <div className="flex max-w-full min-w-0 items-center gap-2 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:overflow-visible">
+    <div className="flex shrink-0 justify-end border-t border-border/60 bg-background px-3 py-2 text-xs text-muted-foreground tabular-nums">
+      <div className="flex max-w-full min-w-0 items-center gap-3 overflow-x-auto whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:overflow-visible">
         {selected.length > 0 ? (
           <>
             <Select
@@ -219,7 +219,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
               </SelectPopup>
             </Select>
             <span aria-hidden className="h-4 w-px shrink-0 bg-border/70" />
-            <div className="flex min-w-0 items-center gap-1.5 max-sm:shrink-0 sm:overflow-x-auto sm:[scrollbar-width:none] sm:[&::-webkit-scrollbar]:hidden">
+            <div className="flex min-w-0 items-center gap-2 max-sm:shrink-0 sm:overflow-x-auto sm:[scrollbar-width:none] sm:[&::-webkit-scrollbar]:hidden">
               {compact ? (
                 selected.map((pool) => {
                   const label = providerLabel(pool.driver);
@@ -228,7 +228,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                       key={pool.driver}
                       role="group"
                       aria-label={label}
-                      className="inline-flex shrink-0 items-center gap-2 rounded-md bg-foreground/[0.045] px-2 py-1"
+                      className="inline-flex shrink-0 items-center gap-2.5 rounded-md bg-foreground/[0.045] px-2.5 py-1"
                     >
                       <ProviderInstanceIcon
                         driverKind={pool.driver}
