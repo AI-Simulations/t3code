@@ -1,14 +1,13 @@
 import type { LimitPoolWindow } from "@t3tools/shared/usageLimits";
 
+export const USAGE_WINDOW_KINDS = ["session", "weekly", "monthly", "other"] as const;
+export type UsageWindowKind = (typeof USAGE_WINDOW_KINDS)[number];
+
 export function selectUsageWindows<T extends Pick<LimitPoolWindow, "kind">>(
   windows: readonly T[],
-  period: "both" | "session" | "weekly",
+  kinds: readonly UsageWindowKind[],
 ) {
-  if (period !== "both") return windows.filter((window) => window.kind === period);
-  const standard = windows.filter(
-    (window) => window.kind === "session" || window.kind === "weekly",
-  );
-  return standard.length ? standard : windows;
+  return windows.filter((window) => kinds.includes(window.kind));
 }
 
 export function usageWindowLabel(

@@ -82,6 +82,7 @@ const accounts = [
   ]),
   account("opencode", [
     { kind: "weekly", label: "Weekly", id: "weekly", usedPercent: 5, windowDurationMins: 10_080 },
+    { kind: "monthly", label: "Go monthly", id: "go_monthly", usedPercent: 30 },
   ]),
 ];
 const pools = collectLimitPools(accounts, NOW);
@@ -118,12 +119,13 @@ it("switches providers with icons, shows Antigravity, and filters and inverts us
   await expect.element(screen.getByText("90%")).toBeVisible();
 
   const windows = screen.getByRole("group", { name: "Usage windows" });
-  await windows.getByRole("button", { name: "5h" }).click();
+  await windows.getByRole("button", { name: "Weekly" }).click();
   await expect.element(screen.getByText("Claude & GPT weekly")).not.toBeInTheDocument();
   await expect.element(screen.getByText("45%")).not.toBeInTheDocument();
   await expect.element(screen.getByText("80%")).toBeVisible();
   await expect.element(screen.getByText("100%")).toBeVisible();
 
+  await windows.getByRole("button", { name: "5h" }).click();
   await windows.getByRole("button", { name: "Weekly" }).click();
   await expect.element(screen.getByText("Claude & GPT 5h")).not.toBeInTheDocument();
   await expect.element(screen.getByText("45%")).toBeVisible();
@@ -137,12 +139,19 @@ it("switches providers with icons, shows Antigravity, and filters and inverts us
   await expect.element(screen.getByText("45%")).toBeVisible();
 
   await provider.click();
-  await grokBuild.click();
+  await page.getByRole("option", { name: /OpenCode/i }).click();
   await antigravity.click();
   await userEvent.keyboard("{Escape}");
-  await expect.element(screen.getByText("Unavailable")).toBeVisible();
-  await windows.getByRole("button", { name: "Both" }).click();
-  await expect.element(screen.getByText("75%")).toBeVisible();
+  await expect.element(screen.getByText("95%")).toBeVisible();
+  await expect.element(screen.getByText("70%")).toBeVisible();
+  await windows.getByRole("button", { name: "Monthly" }).click();
+  await expect.element(screen.getByText("70%")).not.toBeInTheDocument();
+
+  await windows.getByRole("button", { name: "Weekly" }).click();
+  await windows.getByRole("button", { name: "Other" }).click();
+  await expect.element(screen.getByText("95%")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Unavailable")).not.toBeInTheDocument();
+  expect(localStorage.getItem("usage-bar-windows")).toBe("[]");
 });
 
 it("colors usage from green to red and compacts up to four providers", async () => {
@@ -171,6 +180,8 @@ it("colors usage from green to red and compacts up to four providers", async () 
     .element(screen.getByRole("group", { name: /Claude/ }).getByText("10%"))
     .toBeVisible();
   await expect.element(provider.getByText("Codex")).not.toBeInTheDocument();
+  const row = screen.container.querySelector<HTMLElement>(".overflow-x-auto")!;
+  expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth);
 });
 
 it("shows only percentages by default and bars when toggled off", async () => {

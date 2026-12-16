@@ -1,14 +1,16 @@
 import { expect, it } from "vite-plus/test";
 import { selectUsageWindows, usageWindowLabel } from "./selectUsageWindows";
 
-it("keeps all matching limits and never substitutes a different requested period", () => {
+it("shows exactly the chosen window kinds, including none", () => {
   const session = { kind: "session" } as const;
   const weekly = { kind: "weekly" } as const;
-  const all = [session, weekly, weekly];
-  expect(selectUsageWindows(all, "both")).toEqual(all);
-  expect(selectUsageWindows(all, "weekly")).toEqual([weekly, weekly]);
-  expect(selectUsageWindows(all, "session")).toEqual([session]);
-  expect(selectUsageWindows([weekly], "session")).toEqual([]);
+  const monthly = { kind: "monthly" } as const;
+  const all = [session, weekly, weekly, monthly];
+  expect(selectUsageWindows(all, ["session", "weekly", "monthly", "other"])).toEqual(all);
+  expect(selectUsageWindows(all, ["weekly"])).toEqual([weekly, weekly]);
+  expect(selectUsageWindows(all, ["session", "monthly"])).toEqual([session, monthly]);
+  expect(selectUsageWindows(all, [])).toEqual([]);
+  expect(selectUsageWindows([weekly], ["session"])).toEqual([]);
 });
 
 it("shortens 5-hour and Claude and GPT labels for the bar", () => {

@@ -28,14 +28,19 @@ import { Select, SelectItem, SelectPopup, SelectTrigger } from "../ui/select";
 import { Toggle as ToggleButton } from "../ui/toggle";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
-import { selectUsageWindows, usageWindowLabel } from "./selectUsageWindows";
+import {
+  selectUsageWindows,
+  USAGE_WINDOW_KINDS,
+  type UsageWindowKind,
+  usageWindowLabel,
+} from "./selectUsageWindows";
 import { usageLevelColor } from "./usageProviders";
 
 const MAX_PROVIDERS = 4;
 const Period = Schema.Literals(["both", "session", "weekly"]);
+const WindowKinds = Schema.Array(Schema.Literals(USAGE_WINDOW_KINDS));
 const Drivers = Schema.Array(Schema.String);
 
-const isPeriod = Schema.is(Period);
 const poolsAtom = Atom.make((get) =>
   collectLimitPools(
     collectLimitAccounts(get(environmentPresentations.presentationsWithProvidersAtom)),
@@ -119,20 +124,21 @@ function UsageWindowStat({
 
 function PoolWindows({
   pool,
-  period,
+  kinds,
   showUsed,
   compact,
   numbersOnly,
 }: {
   readonly pool: LimitPool;
-  readonly period: "both" | "session" | "weekly";
+  readonly kinds: readonly UsageWindowKind[];
   readonly showUsed: boolean;
   readonly compact: boolean;
   readonly numbersOnly: boolean;
 }) {
   const gt = useGT();
-  const windows = selectUsageWindows(displayLimitWindows(pool), period);
-  if (windows.length === 0) {
+  const available = displayLimitWindows(pool);
+  const windows = selectUsageWindows(available, kinds);
+  if (available.length === 0) {
     return (
       <span className="inline-flex items-center gap-1.5 rounded-md bg-foreground/[0.045] px-2 py-1">
         <GaugeIcon className="size-3.5" aria-hidden />
@@ -155,7 +161,12 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
   const gt = useGT();
   const [legacyDriver] = useLocalStorage("usage-bar-provider", "", Schema.String);
   const [drivers, setDrivers] = useLocalStorage("usage-bar-providers", [], Drivers);
-  const [period, setPeriod] = useLocalStorage("usage-bar-period", "both", Period);
+  const [legacyPeriod] = useLocalStorage("usage-bar-period", "both", Period);
+  const [kinds, setKinds] = useLocalStorage(
+    "usage-bar-windows",
+    legacyPeriod === "both" ? USAGE_WINDOW_KINDS : [legacyPeriod],
+    WindowKinds,
+  );
   const [numbersOnly, setNumbersOnly] = useLocalStorage(
     "usage-bar-numbers-only",
     true,
@@ -253,7 +264,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                       />
                       <PoolWindows
                         pool={pool}
-                        period={period}
+                        kinds={kinds}
                         showUsed={showUsed}
                         compact
                         numbersOnly={numbersOnly}
@@ -264,7 +275,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
               ) : single ? (
                 <PoolWindows
                   pool={single}
-                  period={period}
+                  kinds={kinds}
                   showUsed={showUsed}
                   compact={false}
                   numbersOnly={numbersOnly}
@@ -276,17 +287,18 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
               aria-label={gt`Usage windows`}
               className="shrink-0"
               variant="segmented"
-              value={[period]}
-              onValueChange={(values) => {
-                const value = values[0];
-                if (isPeriod(value)) setPeriod(value);
-              }}
+              multiple
+              value={[...kinds]}
+              onValueChange={(values) =>
+                setKinds(USAGE_WINDOW_KINDS.filter((kind) => values.includes(kind)))
+              }
             >
-              <Toggle value="both">{gt({
-                context: "show both the 5-hour and weekly usage limits",
-              })`Both`}</Toggle>
               <Toggle value="session">{gt({ context: "five-hour usage limit" })`5h`}</Toggle>
               <Toggle value="weekly">{gt({ context: "weekly usage limit" })`Weekly`}</Toggle>
+              <Toggle value="monthly">{gt({ context: "monthly usage limit" })`Monthly`}</Toggle>
+              <Toggle value="other">
+                {gt({ context: "usage limits that are not 5-hour, weekly or monthly" })`Other`}
+              </Toggle>
             </ToggleGroup>
             <ToggleGroup
               aria-label={gt`Usage percentage`}
