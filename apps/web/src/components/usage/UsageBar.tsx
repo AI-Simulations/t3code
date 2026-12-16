@@ -97,7 +97,11 @@ function UsageWindowStat({
       >
         {percent}%
       </strong>
-      <span className="sr-only">{showUsed ? gt`used` : gt`left`}</span>
+      <span className="sr-only">
+        {showUsed
+          ? gt({ context: "after a usage percentage: share of the quota consumed" })`used`
+          : gt({ context: "after a usage percentage: share of the quota remaining" })`left`}
+      </span>
     </span>
   );
   if (!compact) return stat;
@@ -255,9 +259,11 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
                 if (isPeriod(value)) setPeriod(value);
               }}
             >
-              <Toggle value="both">{gt`Both`}</Toggle>
-              <Toggle value="session">{gt`5h`}</Toggle>
-              <Toggle value="weekly">{gt`Weekly`}</Toggle>
+              <Toggle value="both">{gt({
+                context: "show both the 5-hour and weekly usage limits",
+              })`Both`}</Toggle>
+              <Toggle value="session">{gt({ context: "five-hour usage limit" })`5h`}</Toggle>
+              <Toggle value="weekly">{gt({ context: "weekly usage limit" })`Weekly`}</Toggle>
             </ToggleGroup>
             <ToggleGroup
               aria-label={gt`Usage percentage`}
@@ -272,10 +278,10 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
               }}
             >
               <Toggle value="left" aria-label={gt`Show remaining usage`}>
-                {gt`Left`}
+                {gt({ context: "toggle: show the share of the usage quota remaining" })`Left`}
               </Toggle>
               <Toggle value="used" aria-label={gt`Show usage consumed`}>
-                {gt`Used`}
+                {gt({ context: "toggle: show the share of the usage quota consumed" })`Used`}
               </Toggle>
             </ToggleGroup>
           </>
