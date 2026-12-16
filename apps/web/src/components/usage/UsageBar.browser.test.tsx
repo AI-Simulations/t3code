@@ -87,6 +87,8 @@ const accounts = [
 const pools = collectLimitPools(accounts, NOW);
 
 it("switches providers with icons, shows Antigravity, and filters and inverts usage", async () => {
+  localStorage.clear();
+  localStorage.setItem("usage-bar-numbers-only", "false");
   await page.viewport(1440, 900);
   await using screen = await render(<UsageBarControls pools={pools} />);
 
@@ -171,18 +173,21 @@ it("colors usage from green to red and compacts up to four providers", async () 
   await expect.element(provider.getByText("Codex")).not.toBeInTheDocument();
 });
 
-it("shows only percentages when toggled", async () => {
+it("shows only percentages by default and bars when toggled off", async () => {
   localStorage.clear();
   await page.viewport(1440, 900);
   await using screen = await render(<UsageBarControls pools={pools} />);
-  await expect.element(screen.getByText("5h", { exact: true }).first()).toBeVisible();
-
-  await screen.getByRole("button", { name: "Show percentages only" }).click();
+  const toggle = screen.getByRole("button", { name: "Show percentages only" });
+  await expect.element(toggle).toHaveAttribute("aria-pressed", "true");
   await expect.element(screen.getByText("65%")).toBeVisible();
-  await expect
-    .element(screen.getByRole("button", { name: "Show percentages only" }))
-    .toHaveAttribute("aria-pressed", "true");
-  expect(localStorage.getItem("usage-bar-numbers-only")).toBe("true");
+  expect(screen.container.querySelector("strong")?.previousElementSibling?.className).toContain(
+    "hidden",
+  );
+
+  await toggle.click();
+  await expect.element(toggle).toHaveAttribute("aria-pressed", "false");
+  await expect.element(screen.getByText("5h", { exact: true }).first()).toBeVisible();
+  expect(localStorage.getItem("usage-bar-numbers-only")).toBe("false");
 });
 
 it("keeps the bar controls reachable at phone width", async () => {

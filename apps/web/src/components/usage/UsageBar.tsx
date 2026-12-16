@@ -158,7 +158,7 @@ export function UsageBarControls({ pools }: { readonly pools: readonly LimitPool
   const [period, setPeriod] = useLocalStorage("usage-bar-period", "both", Period);
   const [numbersOnly, setNumbersOnly] = useLocalStorage(
     "usage-bar-numbers-only",
-    false,
+    true,
     Schema.Boolean,
   );
   const showUsed = useClientSettings((settings) => settings.usageLimitsShowUsed);
